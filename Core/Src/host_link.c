@@ -366,9 +366,9 @@ static void HostLink_HandleLine(char *line)
                 (current_arg[1] != '=') ||
                 !HostLink_ParseFloat(&current_arg[2], &current_value) ||
                 (*HostLink_SkipToken(current_arg) != '\0') ||
-                (value < 0.0f) || (value > 27.0f) ||
+                (value < 0.0f) || (value > 30.0f) ||
                 (current_value < 0.0f) || (current_value > 5.0f)) {
-                HostLink_Tx("ERR SET use: SET V=0.000..27.000 I=0.000..5.000\r\n");
+                HostLink_Tx("ERR SET use: SET V=0.000..30.000 I=0.000..5.000\r\n");
                 return;
             }
             v_mv = (uint32_t)((value * 1000.0f) + 0.5f);
@@ -386,8 +386,8 @@ static void HostLink_HandleLine(char *line)
             return;
         }
         if (!HostLink_ParseFloat(arg, &value) || (value < 0.0f) ||
-            (value > 27.0f)) {
-            HostLink_Tx("ERR SET range: 0.000..27.000 V\r\n");
+            (value > 30.0f)) {
+            HostLink_Tx("ERR SET range: 0.000..30.000 V\r\n");
             return;
         }
         LdoLink_SetG0Voltage(value);

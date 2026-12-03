@@ -39,7 +39,7 @@
 #define LDO_VIN_MIN_MV               1000U
 #define LDO_VOUT_ZERO_MV             250U
 #define LDO_V_MIN                    0.0f
-#define LDO_V_MAX                    27.0f
+#define LDO_V_MAX                    30.0f
 #define LDO_I_MIN                    0.0f
 #define LDO_I_MAX                    5.0f
 #define LDO_DEFAULT_V                5.0f
@@ -1289,7 +1289,7 @@ void LdoLink_OnUartError(UART_HandleTypeDef *huart)
 int LdoLink_SubmitHostSet(uint8_t seq, uint32_t mv, uint32_t ma,
                           uint8_t *nack_reason)
 {
-    if ((mv > 27000U) || (ma > 5000U)) {
+    if ((mv > 30000U) || (ma > 5000U)) {
         if (nack_reason != NULL) {
             *nack_reason = H7_LINK_NACK_RANGE;
         }
