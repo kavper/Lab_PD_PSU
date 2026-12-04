@@ -101,6 +101,17 @@ BQ76922_Device_t g_bq76922;
 
 #define REGION_BUCK_ENTER_MARGIN_V           1.50f
 #define REGION_BUCK_EXIT_MARGIN_V            0.80f
+/*
+ * BUCK_BOOST <-> BOOST thresholds, scaled with the pack voltage VIN.
+ * Each threshold is the ideal boost-leg low-side duty Dc = 1 - VIN/Vr, so
+ * Vr = VIN/(1 - Dc). Enter BOOST at Dc = 0.25 (Vr = 1.33 VIN), return to
+ * BUCK_BOOST at Dc = 0.15 (Vr = 1.18 VIN). For VIN 14-18 V this is
+ * 18.7-24.0 V up and 16.5-21.2 V down, a 2.2-2.8 V band, which is wider than
+ * the pack sag under load. At the exit point BOOST still has Dc = 0.15,
+ * three times DUTY_BOOST_MIN, and BUCK and BOOST never meet directly.
+ */
+#define REGION_BOOST_ENTER_DUTY              0.25f
+#define REGION_BOOST_EXIT_DUTY               0.15f
 #define REGION_SWITCH_CONFIRM_COUNT          8U
 #define REGION_MIN_DWELL_MS                  200U
 
@@ -552,6 +563,8 @@ static PowerStage_Region_t App_SelectRegionWithHysteresis(PowerStage_Region_t cu
 {
     float buck_enter_threshold = vin - REGION_BUCK_ENTER_MARGIN_V;
     float buck_exit_threshold = vin - REGION_BUCK_EXIT_MARGIN_V;
+    float boost_enter_threshold = vin / (1.0f - REGION_BOOST_ENTER_DUTY);
+    float boost_exit_threshold = vin / (1.0f - REGION_BOOST_EXIT_DUTY);
 
     switch (current) {
         case POWER_REGION_BUCK:
@@ -561,12 +574,18 @@ static PowerStage_Region_t App_SelectRegionWithHysteresis(PowerStage_Region_t cu
             return POWER_REGION_BUCK;
 
         case POWER_REGION_BOOST:
-            return POWER_REGION_BUCK_BOOST;
+            if (setpoint_v <= boost_exit_threshold) {
+                return POWER_REGION_BUCK_BOOST;
+            }
+            return POWER_REGION_BOOST;
 
         case POWER_REGION_BUCK_BOOST:
         default:
             if (setpoint_v <= buck_enter_threshold) {
                 return POWER_REGION_BUCK;
+            }
+            if (setpoint_v >= boost_enter_threshold) {
+                return POWER_REGION_BOOST;
             }
             return POWER_REGION_BUCK_BOOST;
     }
@@ -575,7 +594,8 @@ static PowerStage_Region_t App_SelectRegionWithHysteresis(PowerStage_Region_t cu
 static PowerStage_Region_t App_LimitRegionStep(PowerStage_Region_t current,
                                                PowerStage_Region_t candidate)
 {
-    if (candidate == POWER_REGION_BOOST) {
+    /* BUCK and BOOST are never adjacent: always pass through BUCK_BOOST. */
+    if ((current == POWER_REGION_BUCK) && (candidate == POWER_REGION_BOOST)) {
         return POWER_REGION_BUCK_BOOST;
     }
 
@@ -667,8 +687,8 @@ static void App_ApplyDuty(PowerStage_Region_t region,
             break;
 
         case POWER_REGION_BOOST:
-            /* Diagnostic-only path: not selected by automatic CV region logic.
-             * Buck pass-through HS=100%. duty_c is boost LS, so HS = 1 − D_C. */
+            /* Pure BOOST above about 1.2 VIN. Buck leg HS static 100% (UCC33420
+             * on BUCK_TR_EN). duty_c is boost LS, so HS = 1 − D_C. */
             PowerStage_SetDuty(1.0f, duty_cmd_c);
             buck_hs_end = 1.0f;
             boost_hs_end = 1.0f - duty_cmd_c;
@@ -704,19 +724,51 @@ static void App_OnRegionChange(PowerStage_Region_t old_region,
     }
 
     App_EstimateDutyForRegion(new_region, vin, setpoint_v, &duty_ff_a, &duty_ff_c);
+    control_ff = App_GetRegionControlFeedForward(new_region, duty_ff_a, duty_ff_c);
+
     if ((new_region == POWER_REGION_BUCK_BOOST) && (old_region == POWER_REGION_BUCK)) {
         duty_ff_c = App_Clamp(duty_ff_c,
                               BUCK_BOOST_DUTY_C_INIT_MIN,
                               BUCK_BOOST_DUTY_C_INIT_MAX);
-    }
-
-    if (new_region == POWER_REGION_BUCK_BOOST) {
+        control_ff = duty_ff_c;
         App_ArmBuckBoostSoftstart(duty_ff_c);
+    } else if ((new_region == POWER_REGION_BOOST) && (old_region == POWER_REGION_BUCK_BOOST)) {
+        /*
+         * Keep the conversion ratio A/(1 - Dc) of the last applied duties:
+         * BUCK_BOOST A = 0.8 -> BOOST A = 1.0, so (1 - Dc) grows by 1/0.8.
+         * Using the applied duty instead of the ideal model carries the
+         * real losses over, so VPRE does not jump. In BOOST the PI output
+         * is used directly, so the integrator starts at the new duty.
+         */
+        duty_ff_a = 1.0f;
+        duty_ff_c = 1.0f - ((1.0f - app.duty_cmd_c) / BUCK_BOOST_DUTY_A_BASE);
+        duty_ff_c = App_Clamp(duty_ff_c, DUTY_BOOST_MIN, DUTY_BOOST_MAX);
+        control_ff = duty_ff_c;
+        app.buck_boost_duty_c_cap = BUCK_BOOST_DUTY_C_MAX;
+    } else if ((new_region == POWER_REGION_BUCK_BOOST) && (old_region == POWER_REGION_BOOST)) {
+        /*
+         * Same ratio the other way: (1 - Dc) shrinks by 0.8. No duty soft
+         * start here (VPRE is already up), so the cap is released at once.
+         * In BUCK_BOOST the applied duty is ff + gain * (pi - ff), so the
+         * integrator is set to give the new duty at zero error.
+         */
+        float ctrl_gain = (setpoint_v < vin) ?
+                          BUCK_BOOST_CTRL_GAIN_NEAR_VIN :
+                          BUCK_BOOST_CTRL_GAIN_ABOVE_VIN;
+        float duty_bb_c = 1.0f - (BUCK_BOOST_DUTY_A_BASE * (1.0f - app.duty_cmd_c));
+
+        duty_bb_c = App_Clamp(duty_bb_c, BUCK_BOOST_DUTY_C_MIN, BUCK_BOOST_DUTY_C_MAX);
+        app.buck_boost_softstart_tick_ms = HAL_GetTick() - BUCK_BOOST_DUTY_C_SOFTSTART_MS;
+        app.buck_boost_duty_c_cap = BUCK_BOOST_DUTY_C_MAX;
+        duty_ff_a = BUCK_BOOST_DUTY_A_BASE;
+        control_ff = duty_ff_c + ((duty_bb_c - duty_ff_c) / ctrl_gain);
+        duty_ff_c = duty_bb_c;
+    } else if (new_region == POWER_REGION_BUCK_BOOST) {
+        App_ArmBuckBoostSoftstart(duty_ff_c);
+        control_ff = duty_ff_c;
     } else {
         app.buck_boost_duty_c_cap = BUCK_BOOST_DUTY_C_MAX;
     }
-
-    control_ff = App_GetRegionControlFeedForward(new_region, duty_ff_a, duty_ff_c);
 
     app.region_old_debug = old_region;
     app.region_new_debug = new_region;
@@ -756,13 +808,6 @@ static PowerStage_Region_t App_UpdateRegionHysteresis(float vin,
         app.region_candidate = POWER_REGION_BUCK;
         app.region_candidate_count = 0U;
         return POWER_REGION_BUCK;
-    }
-
-    if (current == POWER_REGION_BOOST) {
-        App_OnRegionChange(current, POWER_REGION_BUCK_BOOST, vin, setpoint_v);
-        app.region_candidate = POWER_REGION_BUCK_BOOST;
-        app.region_candidate_count = 0U;
-        return POWER_REGION_BUCK_BOOST;
     }
 
     candidate = App_LimitRegionStep(current, candidate);
@@ -842,7 +887,7 @@ static void App_SaturateForRegion(PowerStage_Region_t region,
     }
 
     if (region == POWER_REGION_BOOST) {
-        /* Pure BOOST remains diagnostic-only; not selected in normal CV operation. */
+        /* Pure BOOST: PI output is the boost-leg low-side duty directly. */
         float duty_c = ctrl_cmd;
 
         if (duty_c > max_duty) {
