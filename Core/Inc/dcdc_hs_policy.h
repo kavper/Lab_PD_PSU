@@ -27,8 +27,18 @@
 #define DCDC_HS_OCP_HIT_LIMIT            8U     /* consecutive 4 kHz control cycles */
 #endif
 
-#ifndef DCDC_HS_EMERGENCY_OCP_A
-#define DCDC_HS_EMERGENCY_OCP_A         10.00f  /* each G4 half-bridge HS sensor */
+/*
+ * Buck leg (I_IN_BUCK) carries the converter input current.  From a 4S pack
+ * at 14 V, 30 V x 5 A out draws about 11.5 A, so this leg needs 14 A
+ * (INA296 1 mOhm x100 reads up to about 15 A).  The boost leg (I_OUT_BOOST)
+ * carries about the output current and keeps 10 A.
+ */
+#ifndef DCDC_HS_EMERGENCY_OCP_BUCK_A
+#define DCDC_HS_EMERGENCY_OCP_BUCK_A    14.00f
+#endif
+
+#ifndef DCDC_HS_EMERGENCY_OCP_BOOST_A
+#define DCDC_HS_EMERGENCY_OCP_BOOST_A   10.00f
 #endif
 
 #ifndef DCDC_ADC_FULL_SCALE
@@ -97,8 +107,8 @@ static inline bool Dcdc_OcpTripped(uint32_t hits, uint32_t limit)
 
 static inline bool Dcdc_HsEmergencyOvercurrent(float i_buck_a, float i_boost_a)
 {
-    return (i_buck_a >= DCDC_HS_EMERGENCY_OCP_A) ||
-           (i_boost_a >= DCDC_HS_EMERGENCY_OCP_A);
+    return (i_buck_a >= DCDC_HS_EMERGENCY_OCP_BUCK_A) ||
+           (i_boost_a >= DCDC_HS_EMERGENCY_OCP_BOOST_A);
 }
 
 /*

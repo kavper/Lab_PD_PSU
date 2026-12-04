@@ -62,10 +62,12 @@ int main(void)
     ExpectTrue(hits == DCDC_HS_OCP_HIT_LIMIT, "trips after consecutive hits");
     hits = Dcdc_OcpUpdateHits(hits, false, DCDC_HS_OCP_HIT_LIMIT);
     ExpectTrue(hits == (DCDC_HS_OCP_HIT_LIMIT - 1U), "under-limit decays");
-    ExpectTrue(!Dcdc_HsEmergencyOvercurrent(9.99f, 9.99f),
-               "G4 half-bridge currents below 10 A do not emergency-trip");
-    ExpectTrue(Dcdc_HsEmergencyOvercurrent(10.00f, 0.0f),
-               "G4 emergency OCP trips from buck sensor at 10 A");
+    ExpectTrue(!Dcdc_HsEmergencyOvercurrent(13.99f, 9.99f),
+               "G4 currents below 14 A buck / 10 A boost do not emergency-trip");
+    ExpectTrue(!Dcdc_HsEmergencyOvercurrent(11.5f, 5.0f),
+               "30 V x 5 A from a 14 V pack (11.5 A in) does not trip");
+    ExpectTrue(Dcdc_HsEmergencyOvercurrent(14.00f, 0.0f),
+               "G4 emergency OCP trips from buck sensor at 14 A");
     ExpectTrue(Dcdc_HsEmergencyOvercurrent(0.0f, 10.00f),
                "G4 emergency OCP trips from boost sensor at 10 A");
 

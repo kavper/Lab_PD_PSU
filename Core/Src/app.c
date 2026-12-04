@@ -900,7 +900,9 @@ static void App_LatchOcpEvent(void)
     app.ocp_event_i_buck = app.meas.i_hs_buck;
     app.ocp_event_i_boost = app.meas.i_hs_boost;
     app.ocp_event_iout = app.meas.iout;
-    app.ocp_event_ilim = DCDC_HS_EMERGENCY_OCP_A;
+    app.ocp_event_ilim = (app.meas.i_hs_buck >= DCDC_HS_EMERGENCY_OCP_BUCK_A)
+                             ? DCDC_HS_EMERGENCY_OCP_BUCK_A
+                             : DCDC_HS_EMERGENCY_OCP_BOOST_A;
     app.ocp_event_vin = app.meas.vin;
     app.ocp_event_vout = app.meas.vout;
     app.ocp_event_hits = app.ocp_hit_count;
