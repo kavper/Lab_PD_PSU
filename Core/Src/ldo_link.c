@@ -8,6 +8,7 @@
 #include "h7_link_proto.h"
 #include "ldo_ctrl_policy.h"
 #include "ldo_prereg.h"
+#include "power_limit.h"
 #include "link_uart.h"
 #include "remote_sense.h"
 #include "psu_gui_api.h"
@@ -80,6 +81,7 @@ static uint32_t s_last_recover_ms;
 static bool s_output_wanted;
 static LdoKillConfirm s_kill_confirm;
 static uint8_t s_stop_reason;
+static PwrLimit_Trip_t s_pwr_trip;
 static float s_g0_volts = LDO_DEFAULT_V;
 static float s_g0_amps = LDO_DEFAULT_I;
 static bool s_setpoint_dirty;
@@ -657,6 +659,18 @@ static void LdoLink_CtrlTask(uint32_t now_ms)
         }
     } else if (LdoLink_TlmFresh(now_ms)) {
         s_link_drop_latched = false;
+    }
+
+    if ((s_ctrl == LDO_G0_CTRL_RUNNING) && s_output_wanted &&
+        LdoLink_TlmFresh(now_ms) && s_status.output_on) {
+        if (PwrLimit_TripUpdate(&s_pwr_trip, now_ms,
+                                s_status.vout_mv, s_status.iout_ma)) {
+            PwrLimit_TripReset(&s_pwr_trip);
+            LdoLink_HardKillFromFault("output overpower", LDO_STOP_OVERPOWER);
+            return;
+        }
+    } else {
+        PwrLimit_TripReset(&s_pwr_trip);
     }
 
     if (!s_output_wanted && (s_pending == LDO_PENDING_NONE)) {
