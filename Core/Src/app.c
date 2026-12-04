@@ -1837,7 +1837,7 @@ void App_Init(HRTIM_HandleTypeDef *hhrtim,
         Debug_Printf("[APP] WARN: TIM6 ctrl loop start failed");
     }
 
-    Debug_Printf("[APP] Region strategy: BUCK if RSET < VIN-%ld.%02ldV, else BUCK_BOOST (BOOST disabled in auto CV)",
+    Debug_Printf("[APP] Region strategy: BUCK if RSET < VIN-%ld.%02ldV, BOOST from RSET >= VIN/(1-0.25) down to VIN/(1-0.15), else BUCK_BOOST",
                  App_IntPart(buck_enter_margin_x100, 100),
                  App_FracPart(buck_enter_margin_x100, 100));
     Debug_Printf("[APP] BUCK exit threshold: RSET >= VIN-%ld.%02ldV; debug=%lums verbose=%u",
