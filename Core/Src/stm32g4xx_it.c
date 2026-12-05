@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include "bms_store.h"
 #include "board_mx.h"
+#include "app.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -272,6 +273,7 @@ void USART1_IRQHandler(void)
 void ADC1_2_IRQHandler(void)
 {
   /* USER CODE BEGIN ADC1_2_IRQn 0 */
+  App_VpreAwdIrq();
 
   /* USER CODE END ADC1_2_IRQn 0 */
   HAL_ADC_IRQHandler(&hadc1);

@@ -8,6 +8,7 @@
 typedef struct {
     float vin;
     float vout;
+    float vout_fast;   /* VPRE DMA-window mean (128 us) without IIR, for protection */
     float iout;
     float vbat;
     float i_hs_buck;   /* I_IN_BUCK INA296, DMA-window average + IIR */
@@ -31,5 +32,16 @@ uint8_t Measurements_GetLastError(void);
 HAL_StatusTypeDef Measurements_GetLastHalStatus(void);
 uint32_t Measurements_GetDmaUpdateCount(void);
 bool Measurements_IsDmaRunning(void);
+
+/* ADC2 analog watchdog AWD1 on PB2 ADC_VOUT (VPRE), checked on every sample
+ * (every PWM period, 2 us), without filtering. The interrupt is enabled
+ * only while armed. TakeIrq is for ADC1_2_IRQHandler: it returns true once per
+ * trip, clears the flag and leaves the interrupt disabled. */
+void Measurements_VpreAwdArm(float high_v);
+void Measurements_VpreAwdSetHigh(float high_v);
+void Measurements_VpreAwdDisarm(void);
+bool Measurements_VpreAwdTakeIrq(void);
+/* Mean of the newest 4 VPRE samples in the DMA ring (about 8 us). */
+bool Measurements_VpreRecentMean(float *volts);
 
 #endif

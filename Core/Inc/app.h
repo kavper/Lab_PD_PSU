@@ -49,6 +49,8 @@ float App_GetOutputCurrent(void);
 float App_GetHsBuckCurrent(void);
 float App_GetHsBoostCurrent(void);
 bool App_IsStageEnabled(void);
+/* ADC2 AWD1 (VPRE overvoltage brake), called from ADC1_2_IRQHandler. */
+void App_VpreAwdIrq(void);
 uint32_t App_GetStartupHoldRemainingMs(void);
 bool App_IsG0OutputMaster(void);
 

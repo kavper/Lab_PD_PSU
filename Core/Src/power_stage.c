@@ -92,6 +92,7 @@ typedef struct {
     bool refresh_c_active;
     bool tr_en_a_active;
     bool tr_en_c_active;
+    volatile bool braked;
     uint32_t tr_en_rise_ms;
 } PowerStage_Context_t;
 
@@ -921,6 +922,7 @@ bool PowerStage_Enable(void)
     }
 
     ps.enabled = true;
+    ps.braked = false;
     ps.discharge_active = false;
     ps.last_error = POWER_STAGE_ERR_NONE;
     return true;
@@ -939,6 +941,7 @@ void PowerStage_Disable(void)
 
     PowerStage_SetIsolatedSupplies(false);
     ps.enabled = false;
+    ps.braked = false;
     ps.discharge_active = false;
     ps.output_mode = POWER_STAGE_OUTPUT_NONE;
     ps.duty_c_cmd_10k = 0U;
@@ -964,6 +967,7 @@ void PowerStage_SuspendOutputsKeepDriverOn(void)
 
     /* Duty 0 drops HS below threshold → both TR_EN off via SetDuty. */
     ps.enabled = false;
+    ps.braked = false;
     ps.discharge_active = false;
     ps.output_mode = POWER_STAGE_OUTPUT_NONE;
     ps.duty_c_cmd_10k = 0U;
@@ -973,6 +977,42 @@ void PowerStage_SuspendOutputsKeepDriverOn(void)
     ps.refresh_a_active = false;
     ps.refresh_c_active = false;
     ps.last_error = POWER_STAGE_ERR_NONE;
+}
+
+/*
+ * Overvoltage brake. One register write puts all four outputs into their idle
+ * (inactive) level, so it is safe from an ISR even if the main context is
+ * inside a HAL HRTIM call: no HAL lock or handle state is touched. With every
+ * switch off the inductor current can only decay through the body/reverse
+ * paths (it cannot reverse), so VPRE stops being pumped within microseconds.
+ * Compare values, UCC TR_EN and the counters keep running.
+ */
+void PowerStage_BrakeOutputs(void)
+{
+    if ((!ps.initialized) || (ps.hhrtim == NULL) || (ps.hhrtim->Instance == NULL)) {
+        return;
+    }
+
+    ps.hhrtim->Instance->sCommonRegs.ODISR = POWER_STAGE_OUTPUTS;
+    ps.braked = true;
+}
+
+/* Re-enable outputs after a brake. Only while the stage is still enabled. */
+void PowerStage_ReleaseBrake(void)
+{
+    if ((!ps.initialized) || (ps.hhrtim == NULL) || (ps.hhrtim->Instance == NULL)) {
+        return;
+    }
+
+    if (ps.braked && ps.enabled) {
+        ps.hhrtim->Instance->sCommonRegs.OENR = POWER_STAGE_OUTPUTS;
+    }
+    ps.braked = false;
+}
+
+bool PowerStage_IsBraked(void)
+{
+    return ps.braked;
 }
 
 void PowerStage_ForceSafeState(void)

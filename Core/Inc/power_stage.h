@@ -90,6 +90,10 @@ bool PowerStage_Enable(void);
 void PowerStage_Disable(void);
 void PowerStage_SuspendOutputsKeepDriverOn(void);
 void PowerStage_ForceSafeState(void);
+/* Fast overvoltage brake: outputs off/on by direct ODISR/OENR writes. */
+void PowerStage_BrakeOutputs(void);
+void PowerStage_ReleaseBrake(void);
+bool PowerStage_IsBraked(void);
 void PowerStage_SetBuckDischarge(uint32_t pulse_ns, uint32_t every_periods);
 uint32_t PowerStage_GetConfiguredPeriodTicks(void);
 uint32_t PowerStage_GetConfiguredAdcTriggerTicks(void);

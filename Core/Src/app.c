@@ -115,6 +115,43 @@ BQ76922_Device_t g_bq76922;
 #define REGION_SWITCH_CONFIRM_COUNT          8U
 #define REGION_MIN_DWELL_MS                  200U
 
+/*
+ * Fast VPRE overvoltage brake (load dump). The PI loop reads VPRE through a
+ * 128 us mean plus IIR and may move the boost duty only by
+ * BUCK_BOOST_DUTY_C_SLEW_PER_CTRL per 250 us tick, so after a load
+ * disconnect at 4 A VPRE rises by about 15-20 V/ms before the loop reacts.
+ * ADC2 AWD1 compares every VPRE sample (2 us) with ramped setpoint + margin
+ * and the ISR switches all four HRTIM outputs off. The inductor current then
+ * decays through the body/reverse paths and cannot reverse. The fast loop
+ * restarts switching with the duty that matches the measured VPRE (zero
+ * average inductor voltage), so the PI takes over without a current step.
+ */
+#define OVB_TRIP_MARGIN_V                    2.00f
+#define OVB_TRIP_MAX_V                       34.00f
+#define OVB_RELEASE_MARGIN_V                 1.00f
+#define OVB_REARM_MARGIN_V                   1.00f
+#define OVB_MAX_HOLD_TICKS                   40U
+#define OVB_CONFIRM_ALLOW_V                  0.50f
+/* Measured: the BB -> BOOST reconfiguration (buck leg to static high, ADC
+ * trigger point moved) gives a few us of VPRE samples more than 2.5 V high,
+ * which pass the 4-sample confirmation. The AWD is off for this many ticks
+ * after any region change; OVP stays active. */
+#define OVB_REGION_BLANK_TICKS               2U
+
+#define VPRE_CAP_LEN                         512U
+#define VPRE_CAP_PRE_TRIGGER                 128U
+#define VPRE_CAP_MAGIC                       0x56435031UL
+#define VPRE_CAP_STATE_RUN                   0U
+#define VPRE_CAP_STATE_POST                  1U
+#define VPRE_CAP_STATE_FROZEN                2U
+#define VPRE_CAP_TRIG_BRAKE                  1U
+#define VPRE_CAP_TRIG_OVP                    2U
+#define VPRE_CAP_TRIG_DEVIATION              3U
+#define VPRE_CAP_TRIG_MANUAL                 4U
+#define VPRE_CAP_FLAG_BRAKE                  0x01U
+#define VPRE_CAP_FLAG_STAGE                  0x02U
+#define VPRE_CAP_FLAG_ARMED                  0x04U
+
 #define OCP_HIT_COUNT_LIMIT                  DCDC_HS_OCP_HIT_LIMIT
 
 #define OFF_RAMP_DONE_V                      0.020f
@@ -192,7 +229,53 @@ typedef struct {
     float ocp_event_vin;
     float ocp_event_vout;
     uint32_t ocp_event_hits;
+
+    volatile bool ovb_inhibit;
+    bool ovb_armed;
+    bool ovb_active;
+    bool ovb_resume_pending;
+    uint32_t ovb_hold_ticks;
+    uint32_t ovb_count;
+    uint32_t ovb_timeout_count;
+    uint32_t ovb_reject_count;
+    uint32_t ovb_blank_ticks;
+    float ovb_trip_v;
+    float ovb_last_vfast;
 } App_Context_t;
+
+/*
+ * Transient capture for SWD readout (one sample per 250 us control tick).
+ * Runs as a ring; a trigger keeps VPRE_CAP_PRE_TRIGGER samples before it and
+ * fills the rest, then freezes. Write rearm = 1 over SWD to start again.
+ * trig_dev_cv > 0 also triggers on |VPRE_fast - setpoint| above that (10 mV).
+ * Units: voltages in 10 mV, duties in 1/10000, current in mA.
+ */
+typedef struct {
+    uint16_t vfast_cv;
+    uint16_t vfilt_cv;
+    uint16_t vset_cv;
+    uint16_t duty_a_10k;
+    uint16_t duty_c_10k;
+    int16_t i_boost_ma;
+    uint8_t flags;
+    uint8_t region;
+} App_VpreCapSample_t;
+
+typedef struct {
+    uint32_t magic;
+    volatile uint32_t state;
+    volatile uint32_t rearm;
+    volatile uint32_t manual_trigger;
+    volatile uint32_t trig_dev_cv;
+    uint32_t trig_reason;
+    uint32_t trig_tick;
+    uint32_t head;
+    uint32_t post_left;
+    uint32_t sample_size;
+    App_VpreCapSample_t s[VPRE_CAP_LEN];
+} App_VpreCapture_t;
+
+volatile App_VpreCapture_t g_vpre_cap;
 
 static App_Context_t app;
 static uint32_t s_permit_granted_since_ms;
@@ -770,6 +853,10 @@ static void App_OnRegionChange(PowerStage_Region_t old_region,
         app.buck_boost_duty_c_cap = BUCK_BOOST_DUTY_C_MAX;
     }
 
+    Measurements_VpreAwdDisarm();
+    app.ovb_armed = false;
+    app.ovb_blank_ticks = OVB_REGION_BLANK_TICKS;
+
     app.region_old_debug = old_region;
     app.region_new_debug = new_region;
     app.region_trans_debug = 1U;
@@ -935,6 +1022,280 @@ static void App_SaturateForRegion(PowerStage_Region_t region,
     }
 }
 
+static uint16_t App_CapU16(float value, float scale)
+{
+    float scaled = value * scale;
+
+    if (scaled <= 0.0f) {
+        return 0U;
+    }
+    if (scaled >= 65535.0f) {
+        return 65535U;
+    }
+    return (uint16_t)(scaled + 0.5f);
+}
+
+static void App_CapTrigger(uint32_t reason)
+{
+    if (g_vpre_cap.state != VPRE_CAP_STATE_RUN) {
+        return;
+    }
+
+    g_vpre_cap.trig_reason = reason;
+    g_vpre_cap.trig_tick = app.ctrl_tick;
+    g_vpre_cap.post_left = VPRE_CAP_LEN - VPRE_CAP_PRE_TRIGGER;
+    g_vpre_cap.state = VPRE_CAP_STATE_POST;
+}
+
+/* Called once per fast tick (also when the stage is off). */
+static void App_CapRecord(void)
+{
+    volatile App_VpreCapSample_t *smp;
+    float i_ma;
+    float vset;
+    float dev;
+    uint8_t flags = 0U;
+
+    if (g_vpre_cap.magic != VPRE_CAP_MAGIC) {
+        g_vpre_cap.magic = VPRE_CAP_MAGIC;
+        g_vpre_cap.sample_size = sizeof(App_VpreCapSample_t);
+        g_vpre_cap.state = VPRE_CAP_STATE_RUN;
+        g_vpre_cap.head = 0U;
+    }
+
+    if (g_vpre_cap.rearm != 0U) {
+        g_vpre_cap.rearm = 0U;
+        g_vpre_cap.trig_reason = 0U;
+        g_vpre_cap.post_left = 0U;
+        g_vpre_cap.state = VPRE_CAP_STATE_RUN;
+    }
+
+    if (g_vpre_cap.state == VPRE_CAP_STATE_FROZEN) {
+        return;
+    }
+
+    vset = ControlCv_GetRampedSetpoint(&app.cv);
+
+    if (app.ovb_active) {
+        flags |= VPRE_CAP_FLAG_BRAKE;
+    }
+    if (app.stage_enabled) {
+        flags |= VPRE_CAP_FLAG_STAGE;
+    }
+    if (app.ovb_armed) {
+        flags |= VPRE_CAP_FLAG_ARMED;
+    }
+
+    i_ma = app.meas.i_hs_boost * 1000.0f;
+    if (i_ma > 32767.0f) {
+        i_ma = 32767.0f;
+    } else if (i_ma < -32768.0f) {
+        i_ma = -32768.0f;
+    }
+
+    smp = &g_vpre_cap.s[g_vpre_cap.head];
+    smp->vfast_cv = App_CapU16(app.meas.vout_fast, 100.0f);
+    smp->vfilt_cv = App_CapU16(app.meas.vout, 100.0f);
+    smp->vset_cv = App_CapU16(vset, 100.0f);
+    smp->duty_a_10k = App_CapU16(app.duty_cmd_a, 10000.0f);
+    smp->duty_c_10k = App_CapU16(app.duty_cmd_c, 10000.0f);
+    smp->i_boost_ma = (int16_t)i_ma;
+    smp->flags = flags;
+    smp->region = (uint8_t)PowerStage_GetRegion();
+    g_vpre_cap.head = (g_vpre_cap.head + 1U) % VPRE_CAP_LEN;
+
+    if (g_vpre_cap.state == VPRE_CAP_STATE_RUN) {
+        if (g_vpre_cap.manual_trigger != 0U) {
+            g_vpre_cap.manual_trigger = 0U;
+            App_CapTrigger(VPRE_CAP_TRIG_MANUAL);
+        } else if ((g_vpre_cap.trig_dev_cv != 0U) && app.stage_enabled) {
+            dev = app.meas.vout_fast - vset;
+            if (dev < 0.0f) {
+                dev = -dev;
+            }
+            if (dev * 100.0f > (float)g_vpre_cap.trig_dev_cv) {
+                App_CapTrigger(VPRE_CAP_TRIG_DEVIATION);
+            }
+        }
+    } else if (g_vpre_cap.state == VPRE_CAP_STATE_POST) {
+        if (g_vpre_cap.post_left > 0U) {
+            g_vpre_cap.post_left--;
+        }
+        if (g_vpre_cap.post_left == 0U) {
+            g_vpre_cap.state = VPRE_CAP_STATE_FROZEN;
+        }
+    }
+}
+
+static float App_OvbTripLevel(float ramped_setpoint)
+{
+    float level = ramped_setpoint + OVB_TRIP_MARGIN_V;
+
+    if (level > OVB_TRIP_MAX_V) {
+        level = OVB_TRIP_MAX_V;
+    }
+    return level;
+}
+
+/* Brake state off and AWD IRQ disabled. Used on any stage stop/start. */
+static void App_OvbReset(void)
+{
+    Measurements_VpreAwdDisarm();
+    app.ovb_armed = false;
+    app.ovb_active = false;
+    app.ovb_resume_pending = false;
+    app.ovb_hold_ticks = 0U;
+}
+
+/*
+ * Arm/track the AWD threshold while switching normally. It arms only once
+ * VPRE is below setpoint + OVB_REARM_MARGIN_V, so a stage start on a still
+ * charged VPRE, or a slow down-ramp, does not brake at once.
+ */
+static void App_OvbTrack(void)
+{
+    float ramped = ControlCv_GetRampedSetpoint(&app.cv);
+    float trip = App_OvbTripLevel(ramped);
+
+    if (app.ovb_inhibit || !app.stage_enabled || !PowerStage_IsEnabled()) {
+        if (app.ovb_armed) {
+            Measurements_VpreAwdDisarm();
+            app.ovb_armed = false;
+        }
+        return;
+    }
+
+    if (app.ovb_blank_ticks > 0U) {
+        app.ovb_blank_ticks--;
+        return;
+    }
+
+    if (app.ovb_armed) {
+        /* Re-enables the IRQ too, after a rejected spike left it off. */
+        Measurements_VpreAwdArm(trip);
+        app.ovb_trip_v = trip;
+    } else if (app.meas.vout_fast < (ramped + OVB_REARM_MARGIN_V)) {
+        app.ovb_trip_v = trip;
+        app.ovb_armed = true;
+        Measurements_VpreAwdArm(trip);
+    }
+}
+
+/*
+ * Duty that gives zero average inductor voltage at the measured VPRE, and the
+ * PI integrator value that produces it at zero error. Mirrors the region
+ * mapping in App_RunCvLoopFast (direct PI in BUCK and BOOST, ff + gain * (pi
+ * - ff) in BUCK_BOOST).
+ */
+static void App_OvbPresetDuty(PowerStage_Region_t region,
+                              float vin,
+                              float vpre,
+                              float ramped_setpoint,
+                              float *duty_a,
+                              float *duty_c,
+                              float *control_init)
+{
+    float min_duty;
+    float max_duty;
+    float local_a;
+    float local_c;
+    float ctrl;
+
+    vin = App_MaxFloat(vin, 0.10f);
+    vpre = App_MaxFloat(vpre, 0.10f);
+    App_GetDutyLimitsForRegion(region, &min_duty, &max_duty);
+
+    if (region == POWER_REGION_BUCK) {
+        local_a = App_Clamp(vpre / vin, min_duty, max_duty);
+        local_c = 0.0f;
+        ctrl = local_a;
+    } else if (region == POWER_REGION_BOOST) {
+        local_a = 1.0f;
+        local_c = App_Clamp(1.0f - (vin / vpre), min_duty, max_duty);
+        ctrl = local_c;
+    } else {
+        float ff_a = 0.0f;
+        float ff_c = 0.0f;
+        float gain = (ramped_setpoint < vin) ?
+                     BUCK_BOOST_CTRL_GAIN_NEAR_VIN :
+                     BUCK_BOOST_CTRL_GAIN_ABOVE_VIN;
+
+        local_a = BUCK_BOOST_DUTY_A_BASE;
+        local_c = App_Clamp(1.0f - ((BUCK_BOOST_DUTY_A_BASE * vin) / vpre), min_duty, max_duty);
+        App_EstimateDutyForRegion(region, vin, ramped_setpoint, &ff_a, &ff_c);
+        (void)ff_a;
+        ctrl = ff_c + ((local_c - ff_c) / gain);
+    }
+
+    *duty_a = local_a;
+    *duty_c = local_c;
+    *control_init = ctrl;
+}
+
+/*
+ * Runs instead of the PI loop while braked. Release when VPRE has fallen
+ * below setpoint + OVB_RELEASE_MARGIN_V, or after OVB_MAX_HOLD_TICKS (with no
+ * load VPRE barely falls, and the PI then pulls it down at the normal slew).
+ * The matched duty is loaded and the outputs are enabled in the same tick.
+ */
+static void App_OvbService(void)
+{
+    PowerStage_Region_t region = PowerStage_GetRegion();
+    float ramped = ControlCv_GetRampedSetpoint(&app.cv);
+    float duty_a;
+    float duty_c;
+    float control_init;
+
+    if (app.ovb_inhibit) {
+        return;
+    }
+
+    if (app.ovb_resume_pending) {
+        PowerStage_ReleaseBrake();
+        app.ovb_resume_pending = false;
+        app.ovb_active = false;
+        app.ovb_hold_ticks = 0U;
+        return;
+    }
+
+    if (app.ovb_hold_ticks < OVB_MAX_HOLD_TICKS) {
+        app.ovb_hold_ticks++;
+    }
+
+    if ((app.meas.vout_fast >= (ramped + OVB_RELEASE_MARGIN_V)) &&
+        (app.ovb_hold_ticks < OVB_MAX_HOLD_TICKS)) {
+        return;
+    }
+
+    if (app.ovb_hold_ticks >= OVB_MAX_HOLD_TICKS) {
+        app.ovb_timeout_count++;
+    }
+
+    App_OvbPresetDuty(region,
+                      app.meas.vin,
+                      app.meas.vout_fast,
+                      ramped,
+                      &duty_a,
+                      &duty_c,
+                      &control_init);
+
+    App_SetCvLimitsForRegion(region);
+    ControlCv_Reset(&app.cv, control_init);
+#if (CONTROL_CV_USE_2P2Z != 0)
+    Control2p2z_Reset(&app.cv_2p2z, control_init);
+#endif
+    App_ApplyDuty(region, duty_a, duty_c);
+
+    /* Outputs back on in the same tick: under a 5 A load VPRE falls about
+     * 4-5 V per 250 us tick without switching (measured). The new compare is
+     * preloaded, so at most one partial PWM period (2 us) runs at the old
+     * duty, about 1 A of extra inductor current. */
+    PowerStage_ReleaseBrake();
+    app.ovb_resume_pending = false;
+    app.ovb_active = false;
+    app.ovb_hold_ticks = 0U;
+}
+
 static void App_LatchOcpEvent(void)
 {
     if (app.ocp_event_pending) {
@@ -994,8 +1355,16 @@ static void App_FaultShutdown(uint32_t reason)
         App_LatchOcpEvent();
     }
 
+    /* Capture trigger only when OVP is newly latched (this runs every tick
+     * while a fault is latched). */
+    if (((reason & FAULT_OVP) != 0U) && ((app.latched_fault_flags & FAULT_OVP) == 0U)) {
+        App_CapTrigger(VPRE_CAP_TRIG_OVP);
+    }
+
     app.latched_fault_flags |= reason;
     app.fault_flags = app.latched_fault_flags;
+
+    App_OvbReset();
 
     if (app.stage_enabled || PowerStage_IsEnabled() || App_IsDriverAwake()) {
         PowerStage_Disable();
@@ -1044,7 +1413,8 @@ static void App_UpdateFaultFlagsFast(bool adc_ok)
         if (app.meas.vin < VIN_UVLO_LIMIT) {
             flags |= FAULT_UVIN;
         }
-        if (app.meas.vout > VOUT_OVP_LIMIT) {
+        /* vout_fast is the 128 us mean without the 1.1 ms IIR. */
+        if ((app.meas.vout > VOUT_OVP_LIMIT) || (app.meas.vout_fast > VOUT_OVP_LIMIT)) {
             flags |= FAULT_OVP;
         }
 
@@ -1121,9 +1491,24 @@ static void App_RunCvLoopFast(float dt_s)
 
     if ((region == POWER_REGION_BOOST) ||
         (region == POWER_REGION_BUCK_BOOST)) {
+        float duty_c_wanted = duty_cmd_c;
+
         duty_cmd_c = App_SlewLimit(app.duty_cmd_c,
                                    duty_cmd_c,
                                    BUCK_BOOST_DUTY_C_SLEW_PER_CTRL);
+
+        /*
+         * Anti-windup for the slew limit. Without it the integrator kept
+         * growing while the applied duty crawled up at the slew rate, and
+         * VPRE overshot by more than 1 V after a 4-5 A load step in BOOST
+         * (measured at 31.5 V). A slew-limited step counts as saturation in
+         * that direction, so CommitIntegrator freezes the integral.
+         */
+        if (duty_cmd_c < (duty_c_wanted - 1.0e-6f)) {
+            sat_hi = true;
+        } else if (duty_cmd_c > (duty_c_wanted + 1.0e-6f)) {
+            sat_lo = true;
+        }
     }
 
 #if (CONTROL_CV_USE_2P2Z != 0)
@@ -1172,6 +1557,17 @@ static void App_RunBoostFixedTest(void)
     app.active_mode = MODE_CV;
 }
 #endif
+
+static void App_RunCvLoopOrBrake(float dt_s)
+{
+    if (app.ovb_active) {
+        App_OvbService();
+        return;
+    }
+
+    App_RunCvLoopFast(dt_s);
+    App_OvbTrack();
+}
 
 static void App_CheckDisableCondition(void)
 {
@@ -1242,6 +1638,9 @@ static void App_FastControlTask(void)
     }
 
     App_UpdateFaultFlagsFast(adc_ok);
+    if (adc_ok) {
+        App_CapRecord();
+    }
 
     if (app.fault_flags != FAULT_NONE) {
         App_FaultShutdown(app.fault_flags);
@@ -1255,6 +1654,9 @@ static void App_FastControlTask(void)
     app.region_trans_debug = 0U;
 
     if (!app.stage_enabled) {
+        if (app.ovb_armed || app.ovb_active) {
+            App_OvbReset();
+        }
         app.active_mode = MODE_IDLE;
         app.fast_loop_running = false;
         return;
@@ -1271,10 +1673,10 @@ static void App_FastControlTask(void)
     if (app.requested_mode == MODE_CV) {
         app.active_mode = MODE_CV;
         app.off_ramp_done_ticks = 0U;
-        App_RunCvLoopFast(dt_s);
+        App_RunCvLoopOrBrake(dt_s);
     } else if (app.requested_mode == MODE_IDLE) {
         app.active_mode = MODE_CV;
-        App_RunCvLoopFast(dt_s);
+        App_RunCvLoopOrBrake(dt_s);
         App_CheckDisableCondition();
     } else {
         app.pending_disable_request = true;
@@ -1299,6 +1701,7 @@ static bool App_EnableStageSlow(void)
         return true;
     }
 
+    App_OvbReset();
     zero_setpoint = App_IsZeroSetpointTarget();
     setpoint_v = ControlCv_GetRampedSetpoint(&app.cv);
     if (zero_setpoint) {
@@ -1377,11 +1780,18 @@ static bool App_EnableStageSlow(void)
     app.stage_enabled = true;
     app.pending_disable_request = false;
     app.off_ramp_done_ticks = 0U;
+    app.ovb_inhibit = false;
     return true;
 }
 
 static void App_DisableStageSlow(void)
 {
+    /* Disarm first: no brake/resume may touch the outputs during the stop.
+     * The fast loop and the AWD ISR preempt this code, so the inhibit flag
+     * is set before anything else and cleared only by the next enable. */
+    app.ovb_inhibit = true;
+    App_OvbReset();
+
     if (app.stage_enabled || PowerStage_IsEnabled() || App_IsDriverAwake()) {
         PowerStage_Disable();
     }
@@ -2029,6 +2439,53 @@ float App_GetHsBuckCurrent(void)
 float App_GetHsBoostCurrent(void)
 {
     return app.meas.i_hs_boost;
+}
+
+/*
+ * ADC1_2_IRQHandler, priority 0 (same as TIM6, so it never preempts the fast
+ * loop and vice versa). Register writes only.
+ */
+void App_VpreAwdIrq(void)
+{
+    if (!Measurements_VpreAwdTakeIrq()) {
+        return;
+    }
+
+    if (!app.ovb_armed) {
+        return;
+    }
+
+    if (app.ovb_inhibit || !app.stage_enabled || !PowerStage_IsEnabled()) {
+        app.ovb_armed = false;
+        return;
+    }
+
+    /*
+     * Hardware AWD filtering does not work here (see measurements.c), so a
+     * single sample trips the AWD. Confirm with the mean of the newest four
+     * samples (about 8 us), against trip - OVB_CONFIRM_ALLOW_V so that a real
+     * ramp (about 0.02 V/us) is not rejected at its first crossing while the
+     * 8 us mean still lags. A rejected spike leaves the IRQ off until the
+     * next control tick re-enables it, so spikes cost at most 4 kHz of ISRs.
+     */
+    {
+        float recent = 0.0f;
+
+        if (Measurements_VpreRecentMean(&recent) &&
+            (recent < (app.ovb_trip_v - OVB_CONFIRM_ALLOW_V))) {
+            app.ovb_reject_count++;
+            return;
+        }
+        app.ovb_last_vfast = recent;
+    }
+    app.ovb_armed = false;
+
+    PowerStage_BrakeOutputs();
+    app.ovb_active = true;
+    app.ovb_resume_pending = false;
+    app.ovb_hold_ticks = 0U;
+    app.ovb_count++;
+    App_CapTrigger(VPRE_CAP_TRIG_BRAKE);
 }
 
 bool App_IsStageEnabled(void)

@@ -65,6 +65,36 @@ static float Meas_Iir(float prev, float input)
     return prev + MEAS_IIR_ALPHA * (input - prev);
 }
 
+static uint32_t Meas_VoutVoltsToCounts(float volts)
+{
+    float counts = (volts / MEAS_VOUT_DIVIDER_RATIO) * (MEAS_ADC_FULL_SCALE / MEAS_ADC_VREF_V);
+
+    if (counts <= 0.0f) {
+        return 0U;
+    }
+    if (counts >= MEAS_ADC_FULL_SCALE) {
+        return (uint32_t)MEAS_ADC_FULL_SCALE;
+    }
+    return (uint32_t)(counts + 0.5f);
+}
+
+/* AWD1 channel/filter bits need ADSTART = 0, so this runs before DMA start.
+ * Thresholds start at full scale (never trips) and the IRQ stays off. */
+static void Meas_ConfigVpreAwd(ADC_HandleTypeDef *hadc)
+{
+    ADC_TypeDef *adc = hadc->Instance;
+
+    LL_ADC_DisableIT_AWD1(adc);
+    LL_ADC_ConfigAnalogWDThresholds(adc, LL_ADC_AWD1, (uint32_t)MEAS_ADC_FULL_SCALE, 0U);
+    /* No AWD filtering: measured on this board, with AWDFILT = 4 samples the
+     * AWD1 flag never set (HT1 = 100 counts, data about 2000 counts), with
+     * AWDFILT = 0 it set at once. A single noisy sample can only cause a
+     * short, bumpless brake, never a fault. */
+    LL_ADC_SetAWDFilteringConfiguration(adc, LL_ADC_AWD1, LL_ADC_AWD_FILTERING_NONE);
+    LL_ADC_SetAnalogWDMonitChannels(adc, LL_ADC_AWD1, LL_ADC_AWD_CHANNEL_12_REG);
+    LL_ADC_ClearFlag_AWD1(adc);
+}
+
 static void Meas_FillDmaBuffers(void)
 {
     uint32_t i;
@@ -269,6 +299,8 @@ void Measurements_Init(ADC_HandleTypeDef *hadc1, ADC_HandleTypeDef *hadc2)
         return;
     }
 
+    Meas_ConfigVpreAwd(hadc2);
+
     g_meas_ctx.last_hal_status = HAL_ADC_Start_DMA(hadc1,
                                                    (uint32_t *)adc1_dma_buffer,
                                                    MEAS_ADC1_DMA_LENGTH);
@@ -384,6 +416,7 @@ bool Measurements_Update(Measurements_t *meas)
 
     meas->vin = g_meas_ctx.vin_filt;
     meas->vout = g_meas_ctx.vout_filt;
+    meas->vout_fast = vout;
     meas->iout = g_meas_ctx.iout_filt;
     meas->vbat = g_meas_ctx.vbat_filt;
     meas->i_hs_buck = g_meas_ctx.i_hs_buck_filt;
@@ -418,4 +451,97 @@ uint32_t Measurements_GetDmaUpdateCount(void)
 bool Measurements_IsDmaRunning(void)
 {
     return g_meas_ctx.dma_running;
+}
+
+void Measurements_VpreAwdArm(float high_v)
+{
+    ADC_TypeDef *adc;
+
+    if ((!g_meas_ctx.initialized) || (g_meas_ctx.hadc2 == NULL)) {
+        return;
+    }
+
+    adc = g_meas_ctx.hadc2->Instance;
+    LL_ADC_ConfigAnalogWDThresholds(adc, LL_ADC_AWD1, Meas_VoutVoltsToCounts(high_v), 0U);
+    LL_ADC_ClearFlag_AWD1(adc);
+    LL_ADC_EnableIT_AWD1(adc);
+}
+
+void Measurements_VpreAwdSetHigh(float high_v)
+{
+    if ((!g_meas_ctx.initialized) || (g_meas_ctx.hadc2 == NULL)) {
+        return;
+    }
+
+    LL_ADC_ConfigAnalogWDThresholds(g_meas_ctx.hadc2->Instance,
+                                    LL_ADC_AWD1,
+                                    Meas_VoutVoltsToCounts(high_v),
+                                    0U);
+}
+
+void Measurements_VpreAwdDisarm(void)
+{
+    ADC_TypeDef *adc;
+
+    if ((!g_meas_ctx.initialized) || (g_meas_ctx.hadc2 == NULL)) {
+        return;
+    }
+
+    adc = g_meas_ctx.hadc2->Instance;
+    LL_ADC_DisableIT_AWD1(adc);
+    LL_ADC_ConfigAnalogWDThresholds(adc, LL_ADC_AWD1, (uint32_t)MEAS_ADC_FULL_SCALE, 0U);
+    LL_ADC_ClearFlag_AWD1(adc);
+}
+
+bool Measurements_VpreAwdTakeIrq(void)
+{
+    ADC_TypeDef *adc;
+
+    if ((!g_meas_ctx.initialized) || (g_meas_ctx.hadc2 == NULL)) {
+        return false;
+    }
+
+    adc = g_meas_ctx.hadc2->Instance;
+    if ((LL_ADC_IsEnabledIT_AWD1(adc) == 0U) || (LL_ADC_IsActiveFlag_AWD1(adc) == 0U)) {
+        return false;
+    }
+
+    LL_ADC_DisableIT_AWD1(adc);
+    LL_ADC_ClearFlag_AWD1(adc);
+    return true;
+}
+
+/*
+ * Mean of the newest MEAS_AWD_CONFIRM_SAMPLES VPRE samples in the ADC2 DMA
+ * ring (about 8 us), for the AWD ISR to reject single-sample spikes.
+ */
+#define MEAS_AWD_CONFIRM_SAMPLES 4U
+
+bool Measurements_VpreRecentMean(float *volts)
+{
+    uint32_t slot;
+    uint32_t i;
+    uint32_t n = 0U;
+    uint32_t sum = 0U;
+
+    if ((volts == NULL) || (!g_meas_ctx.initialized) || (!Meas_LatestAdc2Slot(&slot))) {
+        return false;
+    }
+
+    for (i = 0U; i < MEAS_AWD_CONFIRM_SAMPLES; i++) {
+        uint32_t idx = (slot + MEAS_DMA_DEPTH - i) % MEAS_DMA_DEPTH;
+        uint16_t raw = adc2_dma_buffer[(idx * MEAS_ADC2_CHANNELS) + 1U];
+
+        if ((raw != MEAS_DMA_SENTINEL) && (raw <= (uint16_t)MEAS_ADC_FULL_SCALE)) {
+            sum += raw;
+            n++;
+        }
+    }
+
+    if (n == 0U) {
+        return false;
+    }
+
+    *volts = Meas_CountsToVoltage((float)sum / (float)n) * MEAS_VOUT_DIVIDER_RATIO;
+    return true;
 }
